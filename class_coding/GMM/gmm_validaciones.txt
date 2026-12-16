@@ -1,0 +1,288 @@
+// gcc gmm_validaciones.c -o validaciones -lTensors_cpu -lm
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "Tensors.h"
+
+typedef struct {
+    NDArrayHandle means0, covs0, weights0;
+} ParamsCustom;
+
+static void verificar(int condicion, const char *mensaje) {
+    if (!condicion) {
+        fprintf(stderr, "FALLO: %s\n", mensaje);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static NDArrayList initialize_parameters(NDArrayHandle X, int K, const char *metodo, const ParamsCustom *custom) {
+    unpack_shape(X, N, D);
+    const char *tipo = dtype(X);
+    NDArrayHandle means;
+
+    if (!strcmp(metodo, "custom")) {
+        verificar(custom && custom->means0 && custom->covs0 && custom->weights0, "Faltan parametros custom");
+        verificar(ndim(custom->means0) == 2 && len(custom->means0) == K && shape_dim(custom->means0, 1) == D,
+                  "Forma de las medias custom");
+        verificar(ndim(custom->covs0) == 3 && len(custom->covs0) == K &&
+                  shape_dim(custom->covs0, 1) == D && shape_dim(custom->covs0, 2) == D,
+                  "Forma de las covarianzas custom");
+        verificar(ndim(custom->weights0) == 1 && len(custom->weights0) == K, "Forma de los pesos custom");
+        return tolist(astype(custom->means0, tipo), astype(custom->covs0, tipo), astype(custom->weights0, tipo));
+    }
+
+    if (!strcmp(metodo, "random_from_data")) {
+        verificar(K <= N, "No hay suficientes filas para inicializar las medias");
+        NDArrayHandle indices = choice(N, shape(K), 0);
+        means = take(X, indices);
+        free_tensors(indices);
+    } else {
+        verificar(!strcmp(metodo, "random"), "Metodo de inicializacion desconocido");
+        means = uniform(0.0, 1.0, shape(K, D), tipo);
+    }
+
+    NDArrayHandle identidad = eye(D, D, 0, tipo);
+    NDArrayHandle cov_base = mul(identidad, 0.01);
+    NDArrayHandle covs = broadcast_to(cov_base, shape(K, D, D));
+    NDArrayHandle weights = full(1.0 / K, shape(K), tipo);
+    free_tensors(identidad, cov_base);
+    return tolist(means, covs, weights);
+}
+
+static NDArrayHandle estimate_log_gaussian_prob(NDArrayHandle X, NDArrayHandle mean, NDArrayHandle cov) {
+    int D = shape_dim(X, 1);
+    NDArrayHandle identidad = eye(D, D, 0, dtype(X));
+    NDArrayHandle regularizacion = mul(identidad, 1e-6);
+    NDArrayHandle cov_estable = add(cov, regularizacion);
+    NDArrayHandle L = linalg_potrf(cov_estable);
+    NDArrayHandle diagonal = diag(L);
+    NDArrayHandle log_diagonal = log(diagonal);
+    NDArrayHandle total = sum(log_diagonal);
+    double log_det = 2.0 * asscalar(total);
+
+    NDArrayHandle centrado = sub(X, mean);
+    NDArrayHandle centrado_T = transpose(centrado);
+    NDArrayHandle Y = linalg_trsm(L, centrado_T);
+    NDArrayHandle Y2 = square(Y);
+    NDArrayHandle quad = sum(Y2, axis(0));
+    double pi = 3.141592653589793;
+    NDArrayHandle suma = add(quad, D * (log)(2.0 * pi) + log_det);
+    NDArrayHandle log_prob = mul(suma, -0.5);
+    free_tensors(identidad, regularizacion, cov_estable, L, diagonal, log_diagonal, total);
+    free_tensors(centrado, centrado_T, Y, Y2, quad, suma);
+    return log_prob;
+}
+
+static NDArrayList e_step(NDArrayHandle X, NDArrayHandle means, NDArrayHandle covs, NDArrayHandle weights) {
+    int K = len(weights);
+    NDArrayList columnas = declare(K);
+    NDArrayHandle log_weights = log(weights);
+    for (int k = 0; k < K; k++) {
+        NDArrayHandle mean = slice(means, k, ":");
+        NDArrayHandle cov = slice(covs, k, ":", ":");
+        NDArrayHandle log_weight = slice(log_weights, range(k, k + 1));
+        NDArrayHandle log_prob = estimate_log_gaussian_prob(X, mean, cov);
+        idx(columnas, k) = add(log_prob, log_weight);
+        free_tensors(mean, cov, log_weight, log_prob);
+    }
+
+    NDArrayHandle log_resp = column_stack(&columnas);
+    NDArrayHandle max_log = max(log_resp, axis(1), 1);
+    NDArrayHandle diferencia = sub(log_resp, max_log);
+    NDArrayHandle exp_dif = exp(diferencia);
+    NDArrayHandle suma = sum(exp_dif, axis(1), dtype(X), 1);
+    NDArrayHandle log_suma = log(suma);
+    NDArrayHandle log_sum_exp = add(max_log, log_suma);
+    NDArrayHandle resp = div(exp_dif, suma);
+    NDArrayHandle lower = sum(log_sum_exp);
+    free_tensors(columnas, log_weights, log_resp, max_log, diferencia, exp_dif, suma, log_suma, log_sum_exp);
+    return tolist(resp, lower);
+}
+
+static NDArrayList m_step(NDArrayHandle X, NDArrayHandle resp) {
+    int K = shape_dim(resp, 1);
+    NDArrayHandle Nk = sum(resp, axis(0));
+    NDArrayHandle weights = div(Nk, (double)len(X));
+    NDArrayList medias = declare(K);
+    NDArrayList covarianzas = declare(K);
+
+    for (int k = 0; k < K; k++) {
+        NDArrayHandle masa = slice(Nk, range(k, k + 1));
+        double escala = 1.0 / fmax(asscalar(masa), 1e-10);
+        NDArrayHandle r = slice(resp, ":", range(k, k + 1));
+        NDArrayHandle X_ponderado = mul(X, r);
+        NDArrayHandle suma = sum(X_ponderado, axis(0));
+        NDArrayHandle mean = mul(suma, escala);
+
+        NDArrayHandle diff = sub(X, mean);
+        NDArrayHandle diff_ponderado = mul(diff, r);
+        NDArrayHandle diff_T = transpose(diff_ponderado);
+        NDArrayHandle producto = dot(diff_T, diff);
+        idx(medias, k) = mean;
+        idx(covarianzas, k) = mul(producto, escala);
+        free_tensors(masa, r, X_ponderado, suma, diff, diff_ponderado, diff_T, producto);
+    }
+
+    NDArrayHandle means = stack(0, &medias);
+    NDArrayHandle covs = stack(0, &covarianzas);
+    free_tensors(Nk, medias, covarianzas);
+    return tolist(means, covs, weights);
+}
+
+static NDArrayList fit(NDArrayHandle X, int K, int max_iter, double tol, const char *metodo, const ParamsCustom *custom) {
+    verificar(ndim(X) == 2 && len(X) > 0 && shape_dim(X, 1) > 0, "Matriz de datos invalida");
+    verificar(K > 0 && max_iter > 0 && tol >= 0.0 && metodo, "Parametros de ajuste invalidos");
+    NDArrayHandle means, covs, weights, resp = NULL;
+    unpack_tensors(initialize_parameters(X, K, metodo, custom), means, covs, weights);
+    NDArrayHandle historial = zeros(shape(max_iter), "float64");
+    double lower_anterior = -1e100;
+    int n_iter = 0;
+
+    while (n_iter < max_iter) {
+        NDArrayHandle lower_bound;
+        free_tensors(resp);
+        unpack_tensors(e_step(X, means, covs, weights), resp, lower_bound);
+        double lower = asscalar(lower_bound);
+        free_tensors(lower_bound, means, covs, weights);
+        unpack_tensors(m_step(X, resp), means, covs, weights);
+
+        slice_assign(historial, lower, n_iter);
+        n_iter++;
+        if (fabs(lower - lower_anterior) / len(X) < tol)
+            break;
+        lower_anterior = lower;
+    }
+
+    NDArrayHandle historial_ll = slice(historial, range(0, n_iter));
+    free_tensors(historial);
+    return tolist(resp, means, covs, weights, historial_ll);
+}
+
+static double error_maximo(NDArrayHandle obtenido, NDArrayHandle esperado) {
+    verificar(ndim(obtenido) == ndim(esperado), "Numero de dimensiones");
+    for (int eje = 0; eje < ndim(esperado); eje++)
+        verificar(shape_dim(obtenido, eje) == shape_dim(esperado, eje), "Forma del tensor");
+
+    NDArrayHandle diferencia = sub(obtenido, esperado);
+    NDArrayHandle error = abs(diferencia);
+    NDArrayHandle maximo = max(error);
+    double resultado = asscalar(maximo);
+    free_tensors(diferencia, error, maximo);
+    return resultado;
+}
+
+static void validar_inicializacion(void) {
+    NDArrayHandle X = array(float64(0.1, 0.2, 0.8, 0.9), shape(2, 2));
+    NDArrayHandle X_invertido = flip(X, axis(0));
+    NDArrayHandle covs_esperadas = array(float64(0.01, 0, 0, 0.01, 0.01, 0, 0, 0.01), shape(2, 2, 2));
+    NDArrayHandle pesos_esperados = full(0.5, shape(2), "float64");
+    NDArrayHandle means, covs, weights;
+
+    unpack_tensors(initialize_parameters(X, 2, "random_from_data", NULL), means, covs, weights);
+    verificar(error_maximo(means, X) < 1e-6 || error_maximo(means, X_invertido) < 1e-6,
+              "random_from_data selecciona filas sin reemplazo");
+    verificar(error_maximo(covs, covs_esperadas) < 1e-6, "Covarianzas iniciales: 0.01 I");
+    verificar(error_maximo(weights, pesos_esperados) < 1e-6, "Pesos iniciales: 1 / K");
+    free_tensors(means, covs, weights);
+
+    unpack_tensors(initialize_parameters(X, 2, "random", NULL), means, covs, weights);
+    NDArrayHandle minimo = min(means);
+    NDArrayHandle maximo = max(means);
+    verificar(ndim(means) == 2 && len(means) == 2 && shape_dim(means, 1) == 2, "Forma de las medias aleatorias");
+    verificar(asscalar(minimo) >= 0.0 && asscalar(maximo) <= 1.0, "Medias aleatorias en [0, 1]");
+    verificar(error_maximo(covs, covs_esperadas) < 1e-6, "Covarianzas de random");
+    verificar(error_maximo(weights, pesos_esperados) < 1e-6, "Pesos de random");
+    free_tensors(means, covs, weights, minimo, maximo);
+
+    NDArrayHandle pesos_custom = array(float64(0.25, 0.75), shape(2));
+    ParamsCustom custom = {X_invertido, covs_esperadas, pesos_custom};
+    unpack_tensors(initialize_parameters(X, 2, "custom", &custom), means, covs, weights);
+    verificar(error_maximo(means, custom.means0) < 1e-6, "Medias de custom");
+    verificar(error_maximo(covs, custom.covs0) < 1e-6, "Covarianzas de custom");
+    verificar(error_maximo(weights, custom.weights0) < 1e-6, "Pesos de custom");
+    free_tensors(X, X_invertido, covs_esperadas, pesos_esperados, pesos_custom, means, covs, weights);
+    puts("OK: inicializacion");
+}
+
+static void validar_gaussiana_y_expectativa(void) {
+    NDArrayHandle X = array(float64(0.5, 0.5, 100.0, 100.0), shape(2, 2));
+    NDArrayHandle mean = zeros(shape(2), "float64");
+    NDArrayHandle cov = array(float64(0.25, 0, 0, 0.25), shape(2, 2));
+    NDArrayHandle log_prob = estimate_log_gaussian_prob(X, mean, cov);
+    NDArrayHandle ejemplo = slice(log_prob, range(0, 1));
+    double resultado = asscalar(ejemplo);
+    verificar(fabs(resultado - (-1.4516)) < 5e-5, "Log-densidad del ejemplo del PDF");
+    printf("OK: log-densidad del PDF = %.4f\n", resultado);
+
+    NDArrayHandle means = zeros(shape(2, 2), "float64");
+    NDArrayHandle covs = stack(0, cov, cov);
+    NDArrayHandle weights = array(float64(0.25, 0.75), shape(2));
+    NDArrayHandle esperadas = array(float64(0.25, 0.75, 0.25, 0.75), shape(2, 2));
+    NDArrayHandle resp, lower;
+    unpack_tensors(e_step(X, means, covs, weights), resp, lower);
+    verificar(error_maximo(resp, esperadas) < 1e-6, "Responsabilidades normalizadas, incluso para el punto lejano");
+    NDArrayHandle total = sum(log_prob);
+    verificar(fabs(asscalar(lower) - asscalar(total)) < 1e-6, "Log-verosimilitud de gaussianas identicas");
+    free_tensors(X, mean, cov, log_prob, ejemplo, means, covs, weights, esperadas, resp, lower, total);
+    puts("OK: paso E");
+}
+
+static void validar_maximizacion(void) {
+    NDArrayHandle X = array(float64(0, 0, 2, 4), shape(2, 2));
+    NDArrayHandle resp = array(float64(0.75, 0.25, 0.5, 0.5), shape(2, 2));
+    NDArrayHandle medias_esperadas = array(float64(0.8, 1.6, 4.0 / 3, 8.0 / 3), shape(2, 2));
+    NDArrayHandle covs_esperadas = array(float64(0.96, 1.92, 1.92, 3.84,
+                                                8.0 / 9, 16.0 / 9, 16.0 / 9, 32.0 / 9), shape(2, 2, 2));
+    NDArrayHandle pesos_esperados = array(float64(0.625, 0.375), shape(2));
+    NDArrayHandle means, covs, weights;
+    unpack_tensors(m_step(X, resp), means, covs, weights);
+    verificar(error_maximo(means, medias_esperadas) < 1e-6, "Medias ponderadas");
+    verificar(error_maximo(covs, covs_esperadas) < 1e-6, "Covarianzas ponderadas");
+    verificar(error_maximo(weights, pesos_esperados) < 1e-6, "Pesos actualizados: Nk / N");
+    free_tensors(resp, medias_esperadas, covs_esperadas, pesos_esperados, means, covs, weights);
+
+    resp = array(float64(1, 0, 1, 0), shape(2, 2));
+    unpack_tensors(m_step(X, resp), means, covs, weights);
+    NDArrayHandle cov_vacia = slice(covs, 1, ":", ":");
+    NDArrayHandle ceros = zeros(shape(2, 2), "float64");
+    verificar(error_maximo(cov_vacia, ceros) < 1e-6, "Covarianza de un grupo vacio sin division por cero");
+    free_tensors(X, resp, means, covs, weights, cov_vacia, ceros);
+    puts("OK: paso M");
+}
+
+static void validar_convergencia(void) {
+    NDArrayHandle X = array(float64(0.1, 0.1, 0.2, 0.2, 0.8, 0.8, 0.9, 0.9), shape(4, 2));
+    NDArrayHandle medias_iniciales = array(float64(0.1, 0.1, 0.9, 0.9), shape(2, 2));
+    NDArrayHandle covs_iniciales = array(float64(0.01, 0, 0, 0.01, 0.01, 0, 0, 0.01), shape(2, 2, 2));
+    NDArrayHandle pesos_iniciales = full(0.5, shape(2), "float64");
+    ParamsCustom custom = {medias_iniciales, covs_iniciales, pesos_iniciales};
+    double tol = 1e-3;
+    NDArrayHandle resp, means, covs, weights, historial;
+    unpack_tensors(fit(X, 2, 100, tol, "custom", &custom), resp, means, covs, weights, historial);
+
+    int n_iter = len(historial);
+    verificar(n_iter >= 2 && n_iter < 100, "Convergencia antes del limite");
+    NDArrayHandle anterior = slice(historial, range(n_iter - 2, n_iter - 1));
+    NDArrayHandle ultimo = slice(historial, range(n_iter - 1, n_iter));
+    verificar(fabs(asscalar(ultimo) - asscalar(anterior)) / len(X) < tol, "Cambio de log-verosimilitud por muestra");
+    NDArrayHandle asignaciones = argmax(resp, 1);
+    NDArrayHandle esperadas = array(int64(0, 0, 1, 1), shape(4));
+    verificar(error_maximo(asignaciones, esperadas) == 0, "Asignaciones por maxima responsabilidad");
+    free_tensors(resp, means, covs, weights, historial, anterior, ultimo, asignaciones, esperadas);
+
+    unpack_tensors(fit(X, 2, 1, tol, "custom", &custom), resp, means, covs, weights, historial);
+    verificar(len(historial) == 1, "Limite de iteraciones");
+    free_tensors(X, medias_iniciales, covs_iniciales, pesos_iniciales, resp, means, covs, weights, historial);
+    puts("OK: convergencia y limite de iteraciones");
+}
+
+int main(void) {
+    seed(1);
+    validar_inicializacion();
+    validar_gaussiana_y_expectativa();
+    validar_maximizacion();
+    validar_convergencia();
+    puts("Todas las validaciones pasaron.");
+    return EXIT_SUCCESS;
+}
